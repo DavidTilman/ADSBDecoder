@@ -2,20 +2,27 @@
 
 A from-scratch ADS-B receiver for .NET. It drives an RTL-SDR dongle directly over
 `librtlsdr`, turns the raw IQ stream into magnitudes, finds Mode S preambles,
-demodulates and CRC-checks 112-bit DF17 frames, decodes the payload, and paints a
-live aircraft table in the terminal.
+demodulates and CRC-checks 112-bit DF17 frames, decodes the payload, resolves
+CPR positions, and shows the traffic either as a live table in the terminal or on
+a WinUI radar scope.
 
 No `dump1090`, no decoding libraries — everything from the USB read down to the
 CRC-24 polynomial is implemented in this repo.
 
-```
-ICAO    CALLSIGN     ALT   SPD   HDG     V/S   AGE
---------------------------------------------------
-4CA2D3  RYR7GX     37000   441   112°    -64    2s
-40631C  EZY83NM    28950   398    87°   1216    0s
-A1B2C3  —           2175   163     —       —    9s
+The solution has three projects:
 
-3 aircraft tracked
+| Project | Type | Target | What it is |
+|---|---|---|---|
+| `ADSBDecoder` | Class library | .NET 8 | Capture, demodulation, decoding and aircraft tracking |
+| `ADSBConsole` | Console app | .NET 10 | Live aircraft table in the terminal (cross-platform) |
+| `AircraftRadar` | WinUI 3 app | .NET 8, Windows 10+ | Radar scope with range rings, compass rose and position trails |
+
+```
+ICAO    CALLSIGN     ALT   SPD   HDG       LAT       LON     V/S   AGE
+----------------------------------------------------------------------
+4CA2D3  RYR7GX     37000   441   112°  51.9120    0.4512     -64    2s
+40631C  EZY83NM    28950   398    87°  52.1034   -0.1187    1216    0s
+A1B2C3  —           2175   163     —         —         —       —    9s
 ```
 
 ## Requirements
@@ -28,7 +35,9 @@ A1B2C3  —           2175   163     —       —    9s
 
 **Software**
 
-- [.NET 10 SDK](https://dotnet.microsoft.com/download) or later.
+- [.NET 10 SDK](https://dotnet.microsoft.com/download) or later (builds all three
+  projects; `AircraftRadar` additionally needs Windows and the Windows App SDK
+  workload).
 - `librtlsdr` native binaries on the library search path (see below).
 - Windows: the dongle must be bound to the WinUSB driver via
   [Zadig](https://zadig.akeo.ie/), otherwise `rtlsdr_open` will fail.
@@ -41,7 +50,8 @@ for `rtlsdr.dll` (Windows), `librtlsdr.so` (Linux) or `librtlsdr.dylib` (macOS).
 On Windows, grab a prebuilt release from
 [librtlsdr](https://github.com/librtlsdr/librtlsdr/releases) or
 [osmocom rtl-sdr](https://ftp.osmocom.org/binaries/windows/rtl-sdr/) and drop
-these next to the built executable (`ADSBDecoder/bin/Debug/net10.0/`):
+these into `ADSBDecoder/native/x64/` (git-ignored). The library project copies
+them into the output of every consumer, including the MSIX-packaged radar app:
 
 - `rtlsdr.dll`
 - `pthreadVC2.dll`
@@ -51,18 +61,26 @@ Use the 64-bit build — mixing a 32-bit DLL into a 64-bit process gives a
 `BadImageFormatException`.
 
 On Linux, installing `librtlsdr` from your package manager (plus a udev rule so
-the device opens without root) is enough.
+the device opens without root) is enough. A custom import resolver also probes the
+versioned sonames `librtlsdr.so.2` and `librtlsdr.so.0`, so the `-dev` package is
+not required.
 
 ## Build and run
 
+Terminal table (any OS):
+
 ```sh
-dotnet build ADSBDecoder.slnx
-dotnet run --project ADSBDecoder
+dotnet run --project ADSBConsole
 ```
 
-The program opens device index 0, tunes it, and loops forever. `Ctrl+C` to quit.
-If it prints `No RTL-SDR found`, the dongle is not enumerating — check the driver
-binding before anything else.
+Radar scope (Windows, x64): open `ADSBDecoder.slnx` in Visual Studio, set
+`AircraftRadar` as the startup project with the `x64` platform, and run it. It is
+an MSIX-packaged app, so it is deployed and launched from Visual Studio rather
+than with `dotnet run`.
+
+Both open device index 0, tune it, and loop until closed (`Ctrl+C` in the
+console). If the console prints `No RTL-SDR device found`, the dongle is not
+enumerating — check the driver binding before anything else.
 
 ## How it works
 
@@ -81,7 +99,9 @@ dongle once in its constructor:
 
 `rtlsdr_reset_buffer` is called before the first read — without it the driver
 hands back stale samples. `ReadChunk` then does a blocking `rtlsdr_read_sync`
-into a 262144-byte buffer (131072 IQ pairs, ~65 ms of air time per chunk).
+into a 262144-byte buffer (131072 IQ pairs, ~65 ms of air time per chunk). The
+chunk length must be a multiple of 512 bytes (the USB transfer size), and the
+constructor throws if it is not or if the device fails to open.
 
 ### 2. IQ to magnitude — `ChunkConverter.cs`
 
@@ -159,36 +179,60 @@ yields `null` rather than a fabricated zero.
 Each decoder returns a `record` — `Identification`, `AirbornePosition`,
 `AirborneVelocity` — all deriving from `AdsbMessage`.
 
-### 6. Aircraft tracking — `Aircraft.cs`
+### 6. Aircraft tracking and position — `Aircraft.cs`
 
 `AircraftRegistry` keys aircraft by ICAO address, creating an `Aircraft` on first
 sight and folding each subsequent message into it. Anything not heard from for
 60 seconds is dropped.
 
+Each aircraft keeps its latest even and odd CPR frames. Once it has one of each,
+received within 10 seconds of each other and in the same longitude zone (`NL`),
+`DecodePosition` performs a global CPR decode to a real latitude and longitude.
+
 `ToString` renders the whole table with ANSI erase sequences (`\x1b[K`,
-`\x1b[0J`), so `Program` can park the cursor at 0,0 and overwrite in place — no
-flicker, no full clear.
+`\x1b[0J`), so the console app can park the cursor at 0,0 and overwrite in place
+— no flicker, no full clear.
+
+### 7. Radar display — `AircraftRadar/`
+
+`RadioService` runs the capture loop on a background thread and is the sole owner
+of the registry; the UI only ever sees immutable `AircraftState` snapshots taken
+under a lock. `RadarViewModel` samples those on a timer and syncs an observable
+collection in place, and `Projection` maps lat/lon onto the canvas around a fixed
+centre. The scope draws range rings out to 80 NM, a compass rose, and a short
+trail of past positions behind each aircraft.
 
 ## Project layout
 
 ```
-ADSBDecoder/
-├── Program.cs           Main loop: read chunk → magnitudes → scan → render
-├── Radio.cs             RTL-SDR lifecycle and tuning
-├── RtlSdr.cs            P/Invoke declarations for librtlsdr
-├── ChunkConverter.cs    Interleaved IQ bytes → magnitude samples
-├── FrameDecoder.cs      Preamble detection, PPM demodulation, Mode S CRC-24
-├── Frame.cs             Parsed DF17 frame header + raw 56-bit payload
-├── MessageDecoder.cs    Type-code dispatch table and the payload decoders
-├── Message.cs           Decoded message record types
-└── Aircraft.cs          Per-aircraft state and the terminal table
+ADSBDecoder.slnx
+├── ADSBDecoder/             Decoder library
+│   ├── Radio.cs             RTL-SDR lifecycle and tuning
+│   ├── RtlSdr.cs            P/Invoke declarations and native library resolver
+│   ├── ChunkConverter.cs    Interleaved IQ bytes → magnitude samples
+│   ├── FrameDecoder.cs      Preamble detection, PPM demodulation, Mode S CRC-24
+│   ├── Frame.cs             Parsed DF17 frame header + raw 56-bit payload
+│   ├── MessageDecoder.cs    Type-code dispatch table and the payload decoders
+│   ├── Message.cs           Decoded message record types
+│   ├── Aircraft.cs          Per-aircraft state, CPR position decode, terminal table
+│   └── native/x64/          librtlsdr DLLs for Windows (not committed)
+├── ADSBConsole/
+│   └── Program.cs           Main loop: read chunk → magnitudes → scan → render
+└── AircraftRadar/           WinUI 3 radar scope
+    ├── RadioService.cs      Capture thread and thread-safe registry snapshots
+    ├── RadarViewModel.cs    Timer-driven sync of aircraft view models
+    ├── AircraftViewModel.cs Per-aircraft symbol, label and trail
+    ├── Projection.cs        Lat/lon → screen coordinates
+    └── MainWindow.xaml      Range rings, compass rose and aircraft layers
 ```
 
 ## Current limitations
 
-- **No position fix.** CPR latitude/longitude are decoded and stored raw, but the
-  odd/even CPR pair is never solved into real coordinates, so no lat/lon is
-  displayed yet.
+- **Global CPR only.** Positions need a fresh even/odd pair; there is no
+  local (reference-position) decode, so a newly seen aircraft has no position
+  until both frames arrive.
+- **Fixed radar centre.** The scope is centred on a hard-coded location
+  (`Projection.DefaultCentreLat/Lon`).
 - **DF17 only.** No DF11 acquisition squitters, no DF20/21 Comm-B, no TIS-B.
 - **No error correction.** Frames with a single-bit error are discarded rather
   than repaired, which costs some range compared to `dump1090`.
