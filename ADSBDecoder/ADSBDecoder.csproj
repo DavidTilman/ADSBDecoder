@@ -11,6 +11,7 @@
     <!-- The radar UI drives the capture loop (Radio, ChunkConverter, FrameDecoder are internal).
          No decoder type or behaviour is changed; this only grants read access to them. -->
     <InternalsVisibleTo Include="AircraftRadar" />
+    <InternalsVisibleTo Include="ADSBConsole" />
   </ItemGroup>
 
   <!--
